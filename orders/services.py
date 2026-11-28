@@ -51,9 +51,9 @@ def checkout(user):
 
         products = {
             p.pk: p
-            for p in Product.objects.select_for_update().filter(
-                pk__in=[line.product_id for line in lines], is_active=True
-            )
+            for p in Product.objects.select_for_update()
+            .filter(pk__in=[line.product_id for line in lines], is_active=True)
+            .order_by("pk")
         }
         total = 0
         for line in lines:
@@ -81,3 +81,61 @@ def checkout(user):
             )
         cart.items.all().delete()
         return order
+
+
+class OrderNotPayable(CheckoutError):
+    pass
+
+
+def pay_order(order_id, user=None):
+    """Confirm a pending order. Refuses once the hold has run out."""
+    from .tasks import send_order_confirmation
+
+    with transaction.atomic():
+        order = Order.objects.select_for_update().get(pk=order_id)
+        if user is not None and order.user_id != user.pk:
+            raise Order.DoesNotExist
+        if order.status != Order.PENDING:
+            raise OrderNotPayable(f"order is {order.status}")
+        if order.expires_at <= timezone.now():
+            raise OrderNotPayable("the hold has run out")
+        order.status = Order.CONFIRMED
+        order.confirmed_at = timezone.now()
+        order.save(update_fields=["status", "confirmed_at"])
+        transaction.on_commit(lambda: send_order_confirmation.delay(order.pk))
+    return order
+
+
+def release_order(order_id, new_status):
+    """Give a pending order's stock back. Safe to call twice: the second call
+    finds the order no longer pending and does nothing."""
+    with transaction.atomic():
+        order = Order.objects.select_for_update().get(pk=order_id)
+        if order.status != Order.PENDING:
+            return False
+        items = list(order.items.all())
+        # Lock in id order, the same order checkout reads them in, so two
+        # releases that share products cannot wait on each other.
+        locked = {
+            p.pk: p
+            for p in Product.objects.select_for_update()
+            .filter(pk__in=[i.product_id for i in items])
+            .order_by("pk")
+        }
+        for item in items:
+            product = locked[item.product_id]
+            product.stock += item.quantity
+            product.save(update_fields=["stock"])
+        order.status = new_status
+        order.save(update_fields=["status"])
+        return True
+
+
+def expire_due_orders(limit=500):
+    now = timezone.now()
+    ids = list(
+        Order.objects.filter(status=Order.PENDING, expires_at__lte=now)
+        .order_by("expires_at")
+        .values_list("pk", flat=True)[:limit]
+    )
+    return sum(release_order(pk, Order.EXPIRED) for pk in ids)

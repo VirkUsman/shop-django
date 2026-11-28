@@ -102,7 +102,13 @@ def pay_order(order_id, user=None):
         order.status = Order.CONFIRMED
         order.confirmed_at = timezone.now()
         order.save(update_fields=["status", "confirmed_at"])
-        transaction.on_commit(lambda: send_order_confirmation.delay(order.pk))
+
+        def queue_confirmation():
+            send_order_confirmation.delay(order.pk)
+
+        # robust=True: a broker outage here is logged, not raised. The order is
+        # already confirmed and committed, and the reconcile task re-queues it.
+        transaction.on_commit(queue_confirmation, robust=True)
     return order
 
 
@@ -139,3 +145,14 @@ def expire_due_orders(limit=500):
         .values_list("pk", flat=True)[:limit]
     )
     return sum(release_order(pk, Order.EXPIRED) for pk in ids)
+
+
+def orders_missing_confirmation(older_than=timedelta(minutes=5)):
+    cutoff = timezone.now() - older_than
+    return list(
+        Order.objects.filter(
+            status=Order.CONFIRMED,
+            confirmation_sent_at__isnull=True,
+            confirmed_at__lte=cutoff,
+        ).values_list("pk", flat=True)[:500]
+    )

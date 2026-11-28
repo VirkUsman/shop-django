@@ -105,3 +105,33 @@ def test_beat_schedule_names_a_registered_task():
     app.loader.import_default_modules()
     for entry in settings.CELERY_BEAT_SCHEDULE.values():
         assert entry["task"] in app.tasks
+
+
+def test_a_down_broker_does_not_undo_a_payment(make_user, make_product, monkeypatch):
+    def refuse(pk):
+        raise ConnectionError("redis is down")
+
+    monkeypatch.setattr("orders.tasks.send_order_confirmation.delay", refuse)
+    user = make_user()
+    set_cart_line(user, make_product(), 1)
+    order = checkout(user)
+
+    paid = pay_order(order.pk)
+
+    assert paid.status == Order.CONFIRMED
+    assert Order.objects.get(pk=order.pk).status == Order.CONFIRMED
+
+
+def test_unsent_confirmations_are_requeued_after_five_minutes(make_user, make_product, monkeypatch):
+    from orders.tasks import requeue_confirmations
+
+    queued = []
+    monkeypatch.setattr(
+        "orders.tasks.send_order_confirmation.delay", lambda pk: queued.append(pk)
+    )
+    fresh, old = paid_order(make_user, make_product), paid_order(make_user, make_product)
+    Order.objects.filter(pk=old.pk).update(confirmed_at=timezone.now() - timedelta(minutes=6))
+
+    assert requeue_confirmations() == 1
+    assert queued == [old.pk]
+    assert fresh.pk not in queued

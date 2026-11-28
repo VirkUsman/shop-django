@@ -13,6 +13,19 @@ def expire_reservations():
     return expire_due_orders()
 
 
+@shared_task(name="orders.requeue_confirmations")
+def requeue_confirmations():
+    """Safety net for a queue that was down at commit: anything confirmed and
+    still unsent after five minutes is queued again. Safe because the
+    confirmation task is idempotent."""
+    from .services import orders_missing_confirmation
+
+    ids = orders_missing_confirmation()
+    for pk in ids:
+        send_order_confirmation.delay(pk)
+    return len(ids)
+
+
 @shared_task(
     name="orders.send_order_confirmation",
     autoretry_for=(OSError,),

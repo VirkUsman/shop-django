@@ -110,4 +110,8 @@ CELERY_BEAT_SCHEDULE = {
         "task": "orders.expire_reservations",
         "schedule": 60.0,
     },
+    "requeue-unsent-confirmations": {
+        "task": "orders.requeue_confirmations",
+        "schedule": 300.0,
+    },
 }

@@ -1,7 +1,5 @@
 # shop-django
 
-_Built with AI assistance._
-
 The back end of a small shop: a catalogue, a cart, and a checkout that takes
 stock off the shelf for fifteen minutes while the customer pays. If they do not
 pay, a Celery task puts the stock back. If they do, a second task sends one
